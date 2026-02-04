@@ -1,195 +1,160 @@
 # mcplint
 
-**Static security linter for MCP (Model Context Protocol) configuration files.**
+**MCP Server Source Code Security Linter** — Zero-dependency static analysis for MCP (Model Context Protocol) server Python code.
 
-Checks `claude_desktop_config.json`, Cursor `mcp.json`, VS Code `mcp.json`, and other MCP config formats for security issues, misconfigurations, and best practice violations.
+[43% of MCP server implementations contain command injection flaws. 30% permit unrestricted URL fetching.](https://equixly.com/blog/2025/03/29/mcp-server-new-security-nightmare/) mcplint catches these issues before deployment.
 
-Zero dependencies. Stdlib only. Single file.
+## Why mcplint?
 
-## Why?
+Existing MCP security tools (mcpwn, mcp-scan, Cisco mcp-scanner) are **runtime scanners** — they connect to running MCP servers and probe them. mcplint is different: it **statically analyzes your source code** before you ship it.
 
-MCP servers are booming — but most developers copy-paste config snippets from READMEs without reviewing them. Common problems:
+Think of it as ESLint for MCP servers. Catch command injection, SQL injection, SSRF, path traversal, and tool description poisoning in your CI pipeline — not in production.
 
-- **Hardcoded API keys** in config files (committed to repos, shared in Slack)
-- **`npx -y`** auto-installs unvetted npm packages from the registry
-- **`bash -c "curl | sh"`** in server commands (arbitrary code execution)
-- **`/` or `~`** as filesystem root (server can read your SSH keys, `.env` files, everything)
-- **`--privileged` Docker containers** with host filesystem mounts
-- **No auth on HTTP MCP servers** (anyone on the network can connect)
-
-Existing MCP security tools (Cisco mcp-scanner, Invariant mcp-scan) do **dynamic** analysis — they require running servers. mcplint does **static** analysis of the config files themselves, catching issues before any server starts.
-
-## Install
+## Quick Start
 
 ```bash
-# Just download it
-curl -o mcplint.py https://raw.githubusercontent.com/kriskimmerle/mcplint/main/mcplint.py
+# Scan an MCP server file
+python mcplint.py server.py
 
-# Or clone
-git clone https://github.com/kriskimmerle/mcplint.git
-cd mcplint
+# Scan a directory
+python mcplint.py src/
+
+# CI mode (exit 1 if issues found)
+python mcplint.py --check server.py
+
+# JSON output
+python mcplint.py --json server.py
+
+# Only show high+ severity
+python mcplint.py --severity high server.py
+
+# Show fix suggestions
+python mcplint.py --verbose server.py
+
+# Read from stdin
+cat server.py | python mcplint.py -
 ```
 
-No `pip install`. No dependencies. Just Python 3.8+.
+## What It Catches
 
-## Usage
+mcplint detects **15 categories** of security issues in MCP tool, resource, and prompt handlers:
 
-```bash
-# Lint a specific config file
-python3 mcplint.py ~/.claude/claude_desktop_config.json
+| Rule | Severity | What It Detects |
+|------|----------|----------------|
+| **ML01** | 🔴 CRITICAL | **Command Injection** — User input passed to subprocess/os.system/os.popen with shell execution |
+| **ML02** | 🟠 HIGH | **Path Traversal** — User input used in file operations without sanitization |
+| **ML03** | 🔴 CRITICAL | **SQL Injection** — User input formatted into SQL queries (f-strings, .format(), %, concatenation) |
+| **ML04** | 🟠 HIGH | **SSRF** — User-controlled URLs in HTTP requests |
+| **ML05** | 🔴 CRITICAL | **Code Execution** — User input passed to eval/exec/compile |
+| **ML06** | 🔴 CRITICAL | **Unsafe Deserialization** — pickle/yaml.load/marshal in tool handlers |
+| **ML07** | 🔴 CRITICAL | **Hardcoded Secrets** — API keys, tokens, private keys in source code |
+| **ML08** | 🟡 MEDIUM | **Missing Input Validation** — Tool parameters without type annotations |
+| **ML09** | 🟠 HIGH | **Sensitive File Access** — References to .env, .ssh, credentials files |
+| **ML10** | 🟡 MEDIUM | **Information Disclosure** — Returning tracebacks, exception details, env vars |
+| **ML11** | 🟡 MEDIUM | **Missing Error Handling** — Risky operations without try/except |
+| **ML12** | 🔴 CRITICAL | **Description Injection** — Prompt injection patterns in tool docstrings |
+| **ML13** | 🟡 MEDIUM | **Excessive Permissions** — shell=True without user input, sudo commands |
+| **ML14** | 🟡 MEDIUM | **Missing Timeout** — HTTP/subprocess calls without timeout parameter |
+| **ML15** | 🔵 LOW | **Resource Leaks** — Files opened without context managers |
 
-# Auto-detect config files (Claude Desktop, Cursor, VS Code, etc.)
-python3 mcplint.py --auto
+## How It Works
 
-# Verbose output with fix suggestions
-python3 mcplint.py --verbose config.json
+mcplint uses Python's `ast` module to understand your MCP server code:
 
-# JSON output for automation
-python3 mcplint.py --format json config.json
+1. **Finds MCP handlers** — Detects `@mcp.tool()`, `@server.tool()`, `@mcp.resource()`, `@mcp.prompt()` decorators (works with FastMCP, official SDK, and custom setups)
+2. **Identifies user input** — Tool parameters come from LLMs/users and are treated as untrusted
+3. **Traces data flow** — Follows parameter usage through function bodies to find dangerous sinks
+4. **Checks descriptions** — Scans tool docstrings for prompt injection patterns
 
-# CI mode — exit 1 if any errors
-python3 mcplint.py --check config.json
+## Example
 
-# CI mode — exit 1 if grade below B
-python3 mcplint.py config.json --check B
+Given this vulnerable MCP server:
 
-# Filter by severity
-python3 mcplint.py --severity warning config.json
+```python
+import subprocess
+from mcp.server.fastmcp import FastMCP
 
-# Ignore specific rules
-python3 mcplint.py --ignore ML014,ML015 config.json
+mcp = FastMCP("Demo")
 
-# List all rules
-python3 mcplint.py --list-rules
+@mcp.tool()
+def run_command(command: str) -> str:
+    """Execute a shell command"""
+    return subprocess.check_output(command, shell=True).decode()
+
+@mcp.tool()
+def search_db(query: str) -> str:
+    """Search the database"""
+    cursor.execute(f"SELECT * FROM data WHERE q = '{query}'")
+    return str(cursor.fetchall())
 ```
 
-## What It Checks
+mcplint output:
 
-### 🔴 Errors (Security Critical)
+```
+────────────────────────────────────────────────────────────
+  server.py
+────────────────────────────────────────────────────────────
+  🔴 CRITICAL ML01 L9: Command injection: tool 'run_command' passes user input
+     to subprocess.check_output() with shell execution (tool: run_command)
+  🔴 CRITICAL ML03 L14: SQL injection: tool 'search_db' uses f-string with
+     user input in SQL query (tool: search_db)
 
-| Rule | Name | Description |
-|------|------|-------------|
-| ML001 | Shell Injection Risk | Command uses `sh`/`bash`/`cmd` or args contain `\|`, `;`, `` ` ``, `$()` |
-| ML002 | Dangerous Command | `curl \| bash`, `rm -rf /`, `sudo`, `eval`, `exec` in commands |
-| ML003 | Hardcoded Secret | API keys, tokens, passwords hardcoded in env vars (detects 20+ patterns) |
-| ML004 | Overly Broad Filesystem Access | Server has access to `/`, `~`, `/home`, or other root-level paths |
-| ML005 | Unvetted Auto-Install | `npx -y` with unknown packages, `pip install` in commands |
-| ML006 | Secret in Arguments | `--api-key=sk_live_...`, `--token=ghp_...` in command args |
+════════════════════════════════════════════════════════════
+  mcplint — F (0/100)
+  2 finding(s): 🔴 2 critical
+════════════════════════════════════════════════════════════
+```
 
-### 🟡 Warnings (Best Practices)
-
-| Rule | Name | Description |
-|------|------|-------------|
-| ML007 | Relative/Bare Command | Command not an absolute path — PATH hijacking risk |
-| ML008 | Unpinned Package Version | npm/pip packages without version pinning |
-| ML009 | Debug Mode Enabled | `--debug`, `DEBUG=true` in production config |
-| ML010 | Excessive Server Count | 10+ MCP servers increases attack surface |
-| ML011 | HTTP Server Without Auth | HTTP/SSE server without Authorization header |
-| ML012 | Writable Sensitive Paths | Access to `.ssh`, `.aws`, `.env`, `.gnupg`, etc. |
-| ML013 | Deprecated/Abandoned Package | Server uses a known problematic package |
-
-### ℹ️ Info (Awareness)
-
-| Rule | Name | Description |
-|------|------|-------------|
-| ML014 | Network-Capable Server | Server likely makes outbound connections |
-| ML015 | Node.js Supply Chain Surface | Server uses node/npx (larger attack surface) |
-| ML016 | Docker Execution | Checks for `--privileged`, host networking, volume mounts |
-| ML017 | Empty Server Configuration | Server has no command or URL |
-
-## Secret Detection
-
-mcplint detects 20+ secret patterns including:
-
-- OpenAI API keys (`sk-...`, `sk-proj-...`)
-- Anthropic API keys (`sk-ant-...`)
-- GitHub tokens (`ghp_...`, `github_pat_...`)
-- AWS access keys (`AKIA...`)
-- Slack tokens (`xoxb-...`, `xoxp-...`)
-- Stripe keys (`sk_live_...`, `sk_test_...`)
-- Database connection strings (PostgreSQL, MySQL, MongoDB, Redis)
-- JWTs, private keys, SendGrid, Mailgun, Mailchimp keys
-
-## Grading
-
-| Grade | Score | Verdict |
-|-------|-------|---------|
-| A | 90-100 | Looks good ✅ |
-| B | 75-89 | Minor issues — review recommended 🔍 |
-| C | 60-74 | Security hardening needed ⚠️ |
-| D | 40-59 | Significant risks detected 🚨 |
-| F | 0-39 | Critical security issues — do not use as-is 🛑 |
-
-Scoring: Each ERROR deducts 15 points, each WARNING deducts 5 points. INFO items don't affect the score.
-
-## Supported Config Formats
-
-mcplint auto-detects config structure from any of these formats:
-
-| Client | Config File | Location |
-|--------|-------------|----------|
-| Claude Desktop | `claude_desktop_config.json` | `~/.claude/` or `~/Library/Application Support/Claude/` |
-| Cursor | `mcp.json` | `~/.cursor/` |
-| VS Code | `mcp.json` | `.vscode/` (workspace-level) |
-| Claude Code | `.mcp.json` | Project root |
-| Windsurf | `mcp_config.json` | `~/.codeium/windsurf/` |
-| Generic | Any `.json` | With `mcpServers`, `servers`, or `mcp.servers` key |
-
-Both `stdio` (command-based) and `http`/`sse` (URL-based) server types are supported.
-
-## CI/CD Integration
+## CI Integration
 
 ### GitHub Actions
 
 ```yaml
-- name: Lint MCP Config
-  run: |
-    curl -sO https://raw.githubusercontent.com/kriskimmerle/mcplint/main/mcplint.py
-    python3 mcplint.py --check .mcp.json
+- name: Lint MCP Server
+  run: python mcplint.py --check --severity medium src/
 ```
 
 ### Pre-commit
 
-```bash
-# In your CI or pre-commit hook
-python3 mcplint.py --check B --format json .vscode/mcp.json
+```yaml
+- repo: local
+  hooks:
+    - id: mcplint
+      name: mcplint
+      entry: python mcplint.py --check
+      language: python
+      files: '\.py$'
 ```
 
-## Example Output
+## Configuration
 
-```
-mcplint v1.0.0 — MCP Configuration Security Linter
+| Flag | Description |
+|------|-------------|
+| `--check` | Exit 1 if any findings (for CI) |
+| `--json` | JSON output |
+| `--severity` | Minimum severity: info, low, medium, high, critical |
+| `--ignore` | Comma-separated rules to skip: `ML07,ML15` |
+| `--verbose` / `-v` | Show fix suggestions |
+| `--no-color` | Disable emoji output |
 
-File: claude_desktop_config.json
-Config type: claude-desktop
-Servers: 5
-Grade: D (40/100)
-Verdict: Significant risks detected 🚨
+## Key Design Decisions
 
-🔴 ERRORS (4):
-  🔴 [ML003] github: Hardcoded GitHub personal access token in env var GITHUB_TOKEN
-  🔴 [ML001] shell-exec: Command uses shell interpreter: bash
-  🔴 [ML004] filesystem: Overly broad filesystem access: home directory (~)
-  🔴 [ML006] stripe: Stripe live key found in command arguments
+- **MCP-aware**: Only scans files with MCP decorators. Non-MCP Python files are silently skipped.
+- **User input tracking**: Tool parameters are treated as untrusted. Static string arguments are not flagged as injection risks.
+- **Zero false positives on safe patterns**: Parameterized SQL queries, `yaml.safe_load()`, static URLs with user data in params — all pass clean.
+- **Description analysis**: The only static tool that checks for prompt injection in tool docstrings (a real MCP attack vector per [Elastic Security Labs](https://www.elastic.co/security-labs/mcp-tools-attack-defense-recommendations)).
 
-🟡 WARNINGS (3):
-  🟡 [ML005] brave-search: npx -y auto-installs packages without confirmation
-  🟡 [ML009] dev-server: Debug environment variable: DEBUG=true
-  🟡 [ML008] custom-tool: npm package 'mcp-custom' not version-pinned
+## Requirements
 
-Summary: 4 errors, 3 warnings, 2 info
-```
+- Python 3.9+
+- Zero dependencies
 
-## Why Not Use...
+## References
 
-| Tool | Approach | Limitations |
-|------|----------|-------------|
-| [mcp-scan](https://github.com/invariantlabs-ai/mcp-scan) | Dynamic runtime scanning | Requires running servers, has dependencies |
-| [mcp-scanner](https://github.com/cisco-ai-defense/mcp-scanner) | Dynamic + LLM analysis | Requires running servers, needs API keys |
-| Manual review | Reading JSON | Misses subtle patterns, doesn't scale |
-| **mcplint** | **Static config analysis** | **Zero deps, instant, catches config-level issues** |
-
-mcplint complements dynamic scanners — run mcplint first to catch config issues, then use dynamic tools for runtime behavior.
+- [Elastic Security Labs: MCP Tools Attack Vectors](https://www.elastic.co/security-labs/mcp-tools-attack-defense-recommendations) — 43% command injection, tool poisoning, orchestration injection
+- [Equixly: MCP Server Security Nightmare](https://equixly.com/blog/2025/03/29/mcp-server-new-security-nightmare/) — 30% unrestricted URL fetching
+- [Snyk Labs: Prompt Injection Meets MCP](https://labs.snyk.io/resources/prompt-injection-mcp/) — Tool description poisoning
+- [Notepad++ Supply Chain Attack (2026)](https://securelist.com/notepad-supply-chain-attack/118708/) — Why static analysis of tool code matters
 
 ## License
 
