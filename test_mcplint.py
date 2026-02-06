@@ -604,13 +604,13 @@ def run(cmd: str) -> str:
     # ── Integration tests ────────────────────────────────────────
 
     def test_vulnerable_server_low_score(self):
-        findings = self.linter.lint_file("test_vulnerable_server.py")
+        findings = self.linter.lint_file("examples/vulnerable_server.py")
         score = calculate_score(findings)
         self.assertLessEqual(score, 10)
         self.assertTrue(len(findings) >= 30)
 
     def test_secure_server_high_score(self):
-        findings = self.linter.lint_file("test_secure_server.py")
+        findings = self.linter.lint_file("examples/secure_server.py")
         score = calculate_score(findings)
         self.assertGreaterEqual(score, 80)
 
@@ -624,7 +624,7 @@ class TestCLI(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            code = main(["--json", "test_secure_server.py"])
+            code = main(["--json", "examples/secure_server.py"])
 
         output = stdout.getvalue()
         data = json.loads(output)
@@ -640,7 +640,7 @@ class TestCLI(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            code = main(["--check", "test_vulnerable_server.py"])
+            code = main(["--check", "examples/vulnerable_server.py"])
         self.assertEqual(code, 1)
 
 
